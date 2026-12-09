@@ -186,6 +186,53 @@ together:
   enable Mooncake HTTP metadata server and make sure its port does not conflict
   with LMCache `--http-port`.
 
+## Optional: Layerwise QAT for Single-Server Prefix Reuse
+
+This opt-in L2 plugin is for a **single MP server** serving repeated prefixes.
+It uses private Store keys and an in-process index. Do not substitute it for
+the shared L2 in the disaggregated prefill example above: independent MP
+servers cannot discover each other's entries. Restart does not recover the
+index; an unclean shutdown can leave records in the Store. Only a single
+memory replica per group has been validated.
+
+Use a QAT-enabled Store build with the `put_kv` and `get_kv_batch` APIs from
+[Mooncake PR 6029](https://github.com/kvcache-ai/Mooncake/pull/6029). Its
+Python extension must match the MP process interpreter. Install matched
+[LMCache-Layerwise](https://github.com/LMCache/LMCache-Layerwise) and LMCache
+builds with the `take_load_fill` interface. The tested revisions were
+Layerwise `5ca9f1b` and LMCache `0eadc93`. Enable QAT device access in the MP
+process; installing the module alone does not provide hardware access.
+
+For example, this is the tested layout for **Qwen3-32B, BF16, TP=1,
+256 tokens/chunk, four layers per batch**. Each of the 64 layers occupies
+1 MiB per object. For other models, supply the exclusive byte ends of the
+actual contiguous ranges for each object-group ID. Do not reuse these offsets
+for a different dtype, chunk size, sharding, or object layout.
+
+```bash
+lmcache server --host 127.0.0.1 --port 5555 --chunk-size 256 \
+  --l1-size-gb 1 --l1-init-size-gb 1 --eviction-policy LRU \
+  --l2-store-policy skip_l1 --supported-transfer-mode lmcache_driven \
+  --server-module '{"module_path":"lmcache_layerwise.v1.multiprocess.modules.layerwise_transfer","config":{"batch_layers":4}}' \
+  --l2-adapter '{"type":"plugin","module_path":"mooncake.lmcache_layerwise_qat","class_name":"MooncakeLayerwiseQatAdapter","adapter_params":{"capacity_bytes":83886080,"group_ends":{"0":[4194304,8388608,12582912,16777216,20971520,25165824,29360128,33554432,37748736,41943040,46137344,50331648,54525952,58720256,62914560,67108864]},"setup":{"local_hostname":"127.0.0.1","metadata_server":"P2PHANDSHAKE","global_segment_size":536870912,"local_buffer_size":134217728,"protocol":"tcp","rdma_devices":"","master_server_addr":"127.0.0.1:50051"}}}'
+```
+
+Set vLLM's `kv_connector` to `LMCacheLayerwiseMPConnector`,
+`kv_connector_module_path` to `lmcache_layerwise.integration.vllm.lmcache_mp_connector`,
+`kv_role` to `kv_both`, and `kv_load_failure_policy` to `recompute`.
+Point `lmcache.mp.host` and `lmcache.mp.port` at this MP server.
+
+Writes start raw. At 70% of the configured L2 budget, a worker tries cold
+objects in LRU order. It retains the original unless all compressed groups
+are present and their combined physical size is smaller. Provision Store
+headroom above the index budget for the temporary second copy. Homogeneous
+compressed batches can transfer to the GPU before the last group arrives;
+mixed batches wait for full completion. Set `migration_enabled` to `false`
+in `adapter_params` for a raw baseline. In the MP HTTP `/status` response,
+inspect `storage_manager.l2_adapters`: `migrated_objects` counts committed
+migrations and `grouped_reads` counts completed compressed-object reads.
+An L1 hit or a successful generation alone does not demonstrate a QAT read.
+
 ## Additional Resources
 
 * [Mooncake x LMCache: Unite to Pioneer KVCache-Centric LLM Serving System](index.md)
