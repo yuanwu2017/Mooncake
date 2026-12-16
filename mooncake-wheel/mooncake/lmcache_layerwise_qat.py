@@ -78,7 +78,11 @@ class MooncakeLayerwiseQatAdapter(L2AdapterInterface):
         store = MooncakeDistributedStore()
         if not all(
             hasattr(store, method)
-            for method in ("get_kv_batch", "put_kv", "kv_storage_key")
+            for method in (
+                "get_compressed_batch",
+                "put_compressed",
+                "compressed_storage_key",
+            )
         ):
             raise RuntimeError("QAT-enabled Mooncake Store (#6029) required")
         if store.setup(**setup) != 0:
@@ -123,7 +127,7 @@ class MooncakeLayerwiseQatAdapter(L2AdapterInterface):
 
     def _names(self, record):
         return (
-            [self._store.kv_storage_key(name) for name in record.groups]
+            [self._store.compressed_storage_key(name) for name in record.groups]
             if record.groups
             else [record.raw]
         )
@@ -203,10 +207,10 @@ class MooncakeLayerwiseQatAdapter(L2AdapterInterface):
             start = total = 0
             for index, end in enumerate(record.ends):
                 name = f"{record.raw}/{index}"
-                if self._store.put_kv(name, data[start:end], "qat") != 0:
+                if self._store.put_compressed(name, data[start:end], "qat") != 0:
                     raise OSError("Mooncake QAT store failed")
                 names.append(name)
-                physical = self._store.kv_storage_key(name)
+                physical = self._store.compressed_storage_key(name)
                 replicas = self._store.batch_get_replica_desc([physical]).get(
                     physical, []
                 )
@@ -228,7 +232,9 @@ class MooncakeLayerwiseQatAdapter(L2AdapterInterface):
             logger.exception("Mooncake migration failed; retaining raw object")
         finally:
             with self._lock:
-                self._remove([self._store.kv_storage_key(name) for name in names])
+                self._remove(
+                    [self._store.compressed_storage_key(name) for name in names]
+                )
                 self._moving = None
                 self._schedule()
 
@@ -295,7 +301,7 @@ class MooncakeLayerwiseQatAdapter(L2AdapterInterface):
                     if record.groups:
                         start = 0
                         for name, end in zip(record.groups, record.ends):
-                            (block,) = self._store.get_kv_batch(
+                            (block,) = self._store.get_compressed_batch(
                                 [name], end - start, "qat"
                             )
                             dest[start:end] = block

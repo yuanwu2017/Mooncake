@@ -23,7 +23,7 @@ def fill_qat_groups(store, group_keys, ends, destinations, tracker):
         start = 0
         for keys, end in zip(group_keys, ends):
             size = end - start
-            blocks = store.get_kv_batch(keys, size, "qat")
+            blocks = store.get_compressed_batch(keys, size, "qat")
             if len(blocks) != len(buffers) or any(
                 block is None or len(block) != size for block in blocks
             ):

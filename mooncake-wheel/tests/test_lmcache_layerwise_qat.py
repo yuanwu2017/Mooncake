@@ -26,11 +26,11 @@ class _Store(dict):
         self[key] = value
         return 0
 
-    def kv_storage_key(self, name):
+    def compressed_storage_key(self, name):
         return "encoded/" + name
 
-    def put_kv(self, name, value, backend):
-        return self.put(self.kv_storage_key(name), value)
+    def put_compressed(self, name, value, backend):
+        return self.put(self.compressed_storage_key(name), value)
 
     def batch_get_replica_desc(self, names):
         replica = SimpleNamespace(
@@ -40,13 +40,13 @@ class _Store(dict):
         )
         return {name: [replica] for name in names if name in self}
 
-    def get_kv_batch(self, names, size, backend):
+    def get_compressed_batch(self, names, size, backend):
         if names[0].endswith("/1"):
             self.second.set()
             assert self.resume.wait(10)
             if self.fail:
                 return [None] * len(names)
-        return [self[self.kv_storage_key(name)] for name in names]
+        return [self[self.compressed_storage_key(name)] for name in names]
 
     def remove(self, name, force):
         del self[name]
