@@ -1,5 +1,7 @@
 """Mooncake Store reader for an LMCache MP batch of same-layout L1 objects."""
 
+import ctypes
+
 
 def fill_qat_groups(store, group_keys, ends, destinations, tracker):
     """Fill contiguous ranges; the MP caller owns the buffers until settlement.
@@ -20,16 +22,17 @@ def fill_qat_groups(store, group_keys, ends, destinations, tracker):
                 raise ValueError("invalid layer-group range or key count")
             start = end
 
+        bases = [ctypes.addressof(ctypes.c_ubyte.from_buffer(view)) for view in buffers]
         start = 0
         for keys, end in zip(group_keys, ends):
-            size = end - start
-            blocks = store.get_compressed_batch(keys, size, "qat")
-            if len(blocks) != len(buffers) or any(
-                block is None or len(block) != size for block in blocks
-            ):
-                raise ValueError("missing or incomplete Mooncake layer group")
-            for view, block in zip(buffers, blocks):
-                view[start:end] = block
+            capacities = [end - start] * len(bases)
+            results = store.batch_get_compressed_into(
+                keys, [base + start for base in bases], capacities, "qat"
+            )
+            if results != capacities:
+                raise ValueError(
+                    f"incomplete Mooncake layer group at {start}: {results}"
+                )
             tracker.advance(end)
             start = end
     except BaseException:

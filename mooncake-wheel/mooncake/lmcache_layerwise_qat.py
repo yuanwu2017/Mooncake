@@ -1,5 +1,6 @@
 """Single-owner, host-memory Mooncake L2 plugin for LMCache Layerwise MP."""
 
+import ctypes
 import logging
 from collections import Counter, OrderedDict
 from concurrent.futures import ThreadPoolExecutor
@@ -79,12 +80,15 @@ class MooncakeLayerwiseQatAdapter(L2AdapterInterface):
         if not all(
             hasattr(store, method)
             for method in (
-                "get_compressed_batch",
+                "get_compressed_into",
+                "batch_get_compressed_into",
                 "put_compressed",
                 "compressed_storage_key",
             )
         ):
-            raise RuntimeError("QAT-enabled Mooncake Store (#6029) required")
+            raise RuntimeError(
+                "QAT-enabled Mooncake Store with direct reads (#6777) required"
+            )
         if store.setup(**setup) != 0:
             raise RuntimeError("Mooncake Store setup failed")
         return store
@@ -299,13 +303,20 @@ class MooncakeLayerwiseQatAdapter(L2AdapterInterface):
                 for index, _, obj, record in selected:
                     dest = obj.byte_array.cast("B")[: record.ends[-1]]
                     if record.groups:
+                        if len(dest) != record.ends[-1]:
+                            raise ValueError("insufficient Mooncake destination")
+                        base = ctypes.addressof(ctypes.c_ubyte.from_buffer(dest))
                         start = 0
                         for name, end in zip(record.groups, record.ends):
-                            (block,) = self._store.get_compressed_batch(
-                                [name], end - start, "qat"
+                            written = self._store.get_compressed_into(
+                                name, base + start, end - start, "qat"
                             )
-                            dest[start:end] = block
+                            if written != end - start:
+                                logger.error("Incomplete Mooncake read: %s", written)
+                                break
                             start = end
+                        if start != record.ends[-1]:
+                            continue
                         group_reads += 1
                     else:
                         dest[:] = self._store.get(record.raw)

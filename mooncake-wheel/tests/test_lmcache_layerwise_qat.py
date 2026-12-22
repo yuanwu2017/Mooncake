@@ -40,13 +40,23 @@ class _Store(dict):
         )
         return {name: [replica] for name in names if name in self}
 
-    def get_compressed_batch(self, names, size, backend):
+    def get_compressed_into(self, name, address, capacity, backend):
+        value = self[self.compressed_storage_key(name)]
+        assert len(value) == capacity and backend == "qat"
+        ctypes.memmove(address, value, capacity)
+        return capacity - 1 if self.fail and name.endswith("/1") else capacity
+
+    def batch_get_compressed_into(self, names, addresses, capacities, backend):
         if names[0].endswith("/1"):
             self.second.set()
             assert self.resume.wait(10)
             if self.fail:
-                return [None] * len(names)
-        return [self[self.compressed_storage_key(name)] for name in names]
+                return [-1] * len(names)
+
+        return [
+            self.get_compressed_into(name, address, capacity, backend)
+            for name, address, capacity in zip(names, addresses, capacities)
+        ]
 
     def remove(self, name, force):
         del self[name]
@@ -58,6 +68,38 @@ class _Store(dict):
 
 @skipUnless(find_spec("lmcache"), "requires the Layerwise MP build of LMCache")
 class TestAdapter(TestCase):
+    def test_mixed_batch_direct_read(self):
+        from lmcache.v1.distributed.api import ObjectKey
+        from mooncake.lmcache_layerwise_qat import MooncakeLayerwiseQatAdapter
+
+        store = _Store()
+        config = dict(capacity_bytes=20, group_ends={"0": [4, 8]}, setup={})
+        with patch.object(
+            MooncakeLayerwiseQatAdapter, "_open_store", return_value=store
+        ):
+            adapter = MooncakeLayerwiseQatAdapter(config)
+        try:
+            keys = [ObjectKey(name, "model", 0) for name in (b"first", b"second")]
+            adapter.submit_store_task(
+                keys, [_Object(b"abcdefgh"), _Object(b"raw-data")]
+            )
+            adapter._migration.submit(lambda: None).result(10)
+            self.assertEqual(adapter.report_status()["migrated_objects"], 1)
+            for fail in (False, True):
+                store.fail = fail
+                targets = [_Object(bytes(8)), _Object(bytes(8))]
+                task = adapter.submit_load_task(keys, targets)
+                adapter._load.submit(lambda: None).result(10)
+                self.assertIsNone(adapter.take_load_fill(task))
+                result = adapter.query_load_result(task)
+                self.assertEqual(result.test(0), not fail)
+                self.assertTrue(result.test(1))
+                if not fail:
+                    self.assertEqual(bytes(targets[0].byte_array), b"abcdefgh")
+                self.assertEqual(bytes(targets[1].byte_array), b"raw-data")
+        finally:
+            adapter.close()
+
     def test_controller_handoff(self):
         from lmcache.v1.distributed.api import ObjectKey
         from lmcache.v1.distributed.l2_adapters.plugin_l2_adapter import (
