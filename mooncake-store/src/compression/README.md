@@ -13,6 +13,73 @@ Build with `-DWITH_STORE=ON` and `-DSTORE_USE_COMPRESSION=ON` (zlib only) or
 provisioned DC-capable VF, qatlib headers, `libqat` and `libusdm`. A failed QAT
 operation reports an error; there is no silent software retry.
 
+### Optional trusted GPU decode
+
+`-DSTORE_USE_NVCOMP=ON` adds the C++ API in `compression/gpu_codec.h` and
+requires a CUDA toolkit and the nvCOMP 6.1 CMake package. The option is off
+by default. `ProbeGpuDecode()` tests a fixed MCKD v1 frame containing 16 zero
+bytes on the calling thread's current device. The optional hardware bit is a
+driver advertisement, not the selected backend. An unknown bit does not rule
+out CUDA execution. Check `self_test` independently for each selected device.
+`device_query_error` holds the CUDA runtime result of `cudaGetDevice` as an
+integer. Only `cudaErrorNoDevice` indicates no visible GPU; other query errors
+set `self_test` to `DecodeFailed`.
+
+`DecodeTrustedFrameToGpu` accepts a complete host frame and a caller-owned,
+aligned device allocation on the current GPU. The caller guarantees capacity,
+exclusive use and completion of prior writes. This synchronous API uses a
+private stream and nvCOMP's default backend. Only consume output on `Ok`;
+failures may leave partial data. It does not change Store reads or retry on CPU.
+
+For repeated reads, create one `GpuDecodeWorkspace` per worker and device and
+call `workspace.DecodeTrustedFrame(frame, destination, capacity, object_checksum)`.
+Use and destroy it on the same current device. The codec uploads the entire
+frame once. A CUDA kernel scatters RAW chunks and realigns only compressed
+chunks that need it. The workspace retains device buffers and pinned metadata
+until destruction; memory grows with the largest request.
+
+For asynchronous reads, pass a caller-owned CUDA stream on the current GPU
+(null selects the workspace's private stream). The input must be ready on the
+host at submission. Workspace buffers grow before the first frame transfer.
+If submission fails after that transfer is queued, the codec synchronizes the
+stream before returning to protect in-flight buffers.
+Use pinned input for overlap; pageable input, workspace growth and the optional
+CPU object checksum can block submission. Keep input immutable and destination
+exclusive until `Wait()` returns. Do not use CUDA graph capture.
+
+```cpp
+auto status = workspace.DecodeTrustedFrameAsync(
+  frame, destination, capacity, stream, object_checksum);
+if (status == GpuDecodeStatus::Ok) {
+  status = workspace.Wait();
+}
+```
+
+Submission success only means work was accepted. An event recorded on the
+caller stream after submission can order later GPU work, but only `Wait()`
+checks chunk status, output lengths and decoded CRC32. Publish data only after
+it returns `Ok`. One request may be outstanding per workspace (`Busy` on
+resubmission); use separate workspaces for concurrent streams. `Wait()` with
+no request returns `InvalidArgument`. Destruction drains pending GPU work.
+
+All entry points optionally accept the Store's 64-bit `object_checksum` for
+the same physical object and generation. When supplied, `ComputeCrcChecksum`
+covers the complete encoded host frame before any GPU writes. A mismatch returns
+`FrameChecksumMismatch` without touching the destination. Keep the frame immutable
+through the call. Omitting this argument skips the precheck; do not compute the
+expected value from received bytes. The separate MCKD CRC32 over the decoded
+bytes remains mandatory and reports `ChecksumMismatch`. Neither checksum
+authenticates the producer or validates the DEFLATE bitstream.
+
+**Only pass trusted, known-valid DEFLATE streams.** The shared parser checks
+the table and lengths, not the compressed bitstream. Invalid bitstreams can
+cause undefined behavior in nvCOMP. GPU CRC32 checks the decoded bytes after
+execution and cannot make untrusted input safe. Do not wire arbitrary Store
+or network payloads directly to this API.
+
+With `BUILD_UNIT_TESTS=ON`, run `ctest -R '^store_gpu_codec_test$'` in the
+build directory. The device test skips when no device is available.
+
 The C++ API in `compression/block_codec.h` accepts arbitrary byte strings.
 `mooncake::compression::Encode` and `Decode` return
 `tl::expected<std::string, ErrorCode>`. Check the result before accessing it.

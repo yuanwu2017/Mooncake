@@ -1,4 +1,5 @@
 #include "compression/block_codec.h"
+#include "frame.h"
 #include "transform.h"
 
 #include <zlib.h>
@@ -11,14 +12,7 @@
 
 namespace mooncake::compression {
 namespace {
-constexpr size_t kChunk = 32768;
-constexpr std::string_view kMagic = "MCKD";
-constexpr uint8_t kVersion = 1;
-constexpr uint8_t kCodecRawDeflate = 1;
-constexpr uint8_t kChunkRaw = 0;
-constexpr uint8_t kChunkDeflate = 1;
-constexpr size_t kHeader = 16;
-constexpr size_t kChunkEntry = 5;
+using namespace detail;
 
 uint32_t CombineChunkChecksum(uint32_t previous, uint32_t chunk, size_t size) {
     if (size != kChunk) return crc32_combine(previous, chunk, size);
@@ -36,15 +30,6 @@ uint32_t CombineChunkChecksum(uint32_t previous, uint32_t chunk, size_t size) {
 void Append32(std::string& out, uint32_t value) {
     for (unsigned shift = 0; shift < 32; shift += 8)
         out.push_back(static_cast<char>(value >> shift));
-}
-
-uint32_t Read32(std::string_view& in) {
-    if (in.size() < 4) throw std::invalid_argument("truncated KV header");
-    uint32_t value = 0;
-    for (unsigned shift = 0; shift < 32; shift += 8)
-        value |= uint32_t(static_cast<unsigned char>(in[shift / 8])) << shift;
-    in.remove_prefix(4);
-    return value;
 }
 
 class ZlibStream {
@@ -189,41 +174,16 @@ static tl::expected<size_t, ErrorCode> DecodeImpl(std::string_view frame,
                                                   size_t max_output,
                                                   char* destination,
                                                   std::string* owned) {
-    if (frame.size() < kHeader || !frame.starts_with(kMagic))
+    detail::Frame parsed;
+    auto status =
+        detail::ParseFrame(frame, max_output, owned || destination, parsed);
+    if (status == detail::ParseStatus::Overflow)
+        return tl::unexpected(ErrorCode::BUFFER_OVERFLOW);
+    if (status != detail::ParseStatus::Ok)
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
-    frame.remove_prefix(kMagic.size());
-    const auto flags = static_cast<uint8_t>(frame[2]);
-    if (static_cast<uint8_t>(frame[0]) != kVersion ||
-        static_cast<uint8_t>(frame[1]) != kCodecRawDeflate || flags != 0 ||
-        frame[3])
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
-    frame.remove_prefix(4);
-    const size_t size = Read32(frame);
-    if (!owned && !destination && (size || max_output))
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
-    const auto checksum = Read32(frame);
-    if (size > max_output) return tl::unexpected(ErrorCode::BUFFER_OVERFLOW);
-
-    // Validate the whole chunk table before inflating anything.
-    const size_t chunks = (size + kChunk - 1) / kChunk;
-    if (frame.size() / kChunkEntry < chunks)
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
-    std::vector<std::pair<bool, size_t>> table(chunks);
-    size_t payload = 0;
-    for (size_t index = 0; index < chunks; ++index) {
-        const auto kind = static_cast<uint8_t>(frame[0]);
-        frame.remove_prefix(1);
-        const size_t stored = Read32(frame);
-        const size_t logical = std::min(kChunk, size - index * kChunk);
-        if ((kind == kChunkRaw && stored != logical) ||
-            (kind == kChunkDeflate && (stored == 0 || stored >= logical)) ||
-            kind > kChunkDeflate)
-            return tl::unexpected(ErrorCode::INVALID_PARAMS);
-        table[index] = {kind == kChunkDeflate, stored};
-        payload += stored;
-    }
-    if (payload != frame.size())
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    const auto& [size, checksum, table, payload] = parsed;
+    const size_t chunks = table.size();
+    frame = payload;
 
     if (owned) owned->reserve(size);
     ZlibStream stream(false);
