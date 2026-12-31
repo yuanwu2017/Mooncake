@@ -17,7 +17,7 @@ from lmcache.v1.distributed.l2_adapters.base import AdapterUsage, L2AdapterInter
 from lmcache.v1.distributed.pending_fill import FillTracker
 from lmcache.v1.platform import create_event_notifier
 
-from ._layerwise_qat_fill import fill_qat_groups
+from ._layerwise_qat_fill import compressed_group_size, fill_qat_groups
 
 logger = logging.getLogger(__name__)
 
@@ -208,23 +208,14 @@ class MooncakeLayerwiseQatAdapter(L2AdapterInterface):
             data = self._store.get(record.raw)
             if data is None or len(data) != record.ends[-1]:
                 raise OSError("incomplete raw source")
-            start = total = 0
+            start = 0
             for index, end in enumerate(record.ends):
                 name = f"{record.raw}/{index}"
                 if self._store.put_compressed(name, data[start:end], "qat") != 0:
                     raise OSError("Mooncake QAT store failed")
                 names.append(name)
-                physical = self._store.compressed_storage_key(name)
-                replicas = self._store.batch_get_replica_desc([physical]).get(
-                    physical, []
-                )
-                if len(replicas) != 1:
-                    raise ValueError("expected one memory replica")
-                size = replicas[0].get_memory_descriptor().buffer_descriptor.size
-                if size <= 0:
-                    raise ValueError("empty compressed replica")
-                total += size
                 start = end
+            total = compressed_group_size(self._store, names)
             with self._lock:
                 if total < record.size and not self._pins[key] and not self._closed:
                     self._remove([record.raw])

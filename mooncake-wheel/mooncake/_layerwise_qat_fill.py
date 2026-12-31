@@ -1,6 +1,21 @@
-"""Mooncake Store reader for an LMCache MP batch of same-layout L1 objects."""
+"""Mooncake Store operations for LMCache MP layer groups."""
 
 import ctypes
+
+
+def compressed_group_size(store, names):
+    keys = [store.compressed_storage_key(name) for name in names]
+    descriptors = store.batch_get_replica_desc(keys)
+    total = 0
+    for key in keys:
+        replicas = descriptors.get(key, [])
+        if len(replicas) != 1:
+            raise ValueError("expected one memory replica")
+        size = replicas[0].get_memory_descriptor().buffer_descriptor.size
+        if size <= 0:
+            raise ValueError("empty compressed replica")
+        total += size
+    return total
 
 
 def fill_qat_groups(store, group_keys, ends, destinations, tracker):

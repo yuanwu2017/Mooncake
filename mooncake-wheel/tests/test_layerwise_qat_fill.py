@@ -2,10 +2,31 @@ import ctypes
 import unittest
 from unittest.mock import Mock
 
-from mooncake._layerwise_qat_fill import fill_qat_groups
+from mooncake._layerwise_qat_fill import compressed_group_size, fill_qat_groups
 
 
 class TestLayerwiseFill(unittest.TestCase):
+    def test_batched_group_size(self):
+        store = Mock()
+        store.compressed_storage_key.side_effect = "encoded/{}".format
+        first, second = Mock(), Mock()
+        first.get_memory_descriptor.return_value.buffer_descriptor.size = 3
+        second.get_memory_descriptor.return_value.buffer_descriptor.size = 2
+        descriptors = {"encoded/b": [second], "encoded/a": [first]}
+        store.batch_get_replica_desc.return_value = descriptors
+        self.assertEqual(compressed_group_size(store, ["a", "b"]), 5)
+        store.batch_get_replica_desc.assert_called_once_with(["encoded/a", "encoded/b"])
+        del descriptors["encoded/b"]
+        with self.assertRaises(ValueError):
+            compressed_group_size(store, ["a", "b"])
+        descriptors["encoded/b"] = [first, second]
+        with self.assertRaises(ValueError):
+            compressed_group_size(store, ["a", "b"])
+        descriptors["encoded/b"] = [second]
+        second.get_memory_descriptor.return_value.buffer_descriptor.size = 0
+        with self.assertRaises(ValueError):
+            compressed_group_size(store, ["a", "b"])
+
     def reader(self, values):
         def read(keys, addresses, capacities, backend):
             self.assertEqual(backend, "qat")
